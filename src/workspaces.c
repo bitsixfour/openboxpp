@@ -11,6 +11,11 @@
 #include <wlr/types/wlr_ext_workspace_v1.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_scene.h>
+#include <wlr/render/allocator.h>
+#include <wlr/render/pass.h>
+#include <wlr/render/swapchain.h>
+#include "common/lab-scene-rect.h"
+#include "scaled-buffer/scaled-font-buffer.h"
 #include "buffer.h"
 #include "common/font.h"
 #include "common/graphic-helpers.h"
@@ -61,126 +66,243 @@ parse_workspace_index(const char *name)
 }
 
 static void
+render_node(struct wlr_render_pass *pass,
+		struct wlr_scene_node *node, int x, int y,
+		double scale_x, double scale_y)
+{
+	switch (node->type) {
+	case WLR_SCENE_NODE_TREE: {
+		struct wlr_scene_tree *tree = wlr_scene_tree_from_node(node);
+		struct wlr_scene_node *child;
+		wl_list_for_each(child, &tree->children, link) {
+			render_node(pass, child,
+				x + (int)(node->x * scale_x),
+				y + (int)(node->y * scale_y),
+				scale_x, scale_y);
+		}
+		break;
+	}
+	case WLR_SCENE_NODE_BUFFER: {
+		struct wlr_scene_buffer *scene_buffer =
+			wlr_scene_buffer_from_node(node);
+		if (!scene_buffer->buffer) {
+			break;
+		}
+		struct wlr_texture *texture = NULL;
+		struct wlr_client_buffer *client_buffer =
+			wlr_client_buffer_get(scene_buffer->buffer);
+		if (client_buffer) {
+			texture = client_buffer->texture;
+		}
+		if (!texture) {
+			break;
+		}
+		wlr_render_pass_add_texture(pass, &(struct wlr_render_texture_options){
+			.texture = texture,
+			.src_box = scene_buffer->src_box,
+			.dst_box = {
+				.x = x,
+				.y = y,
+				.width = (int)(scene_buffer->dst_width * scale_x),
+				.height = (int)(scene_buffer->dst_height * scale_y),
+			},
+			.transform = scene_buffer->transform,
+		});
+		break;
+	}
+	case WLR_SCENE_NODE_RECT:
+		break;
+	}
+}
+
+static struct wlr_buffer *
+render_thumb(struct output *output, struct view *view,
+		int thumb_w, int thumb_h)
+{
+	if (!view->content_tree || !view->mapped) {
+		return NULL;
+	}
+	if (view->current.width <= 0 || view->current.height <= 0) {
+		return NULL;
+	}
+	struct wlr_buffer *buffer = wlr_allocator_create_buffer(server.allocator,
+		thumb_w, thumb_h,
+		&output->wlr_output->swapchain->format);
+	if (!buffer) {
+		return NULL;
+	}
+	struct wlr_render_pass *pass = wlr_renderer_begin_buffer_pass(
+		server.renderer, buffer, NULL);
+	if (!pass) {
+		wlr_buffer_drop(buffer);
+		return NULL;
+	}
+	double scale_x = (double)thumb_w / view->current.width;
+	double scale_y = (double)thumb_h / view->current.height;
+	render_node(pass, &view->content_tree->node, 0, 0, scale_x, scale_y);
+	if (!wlr_render_pass_submit(pass)) {
+		wlr_buffer_drop(buffer);
+		return NULL;
+	}
+	return buffer;
+}
+
+static void
 _osd_update(void)
 {
 	struct theme *theme = rc.theme;
+	const int margin = 10;
+	const int ws_padding = 4;
+	const int thumb_max_w = 36;
+	const int thumb_max_h = 27;
 
-	/* Settings */
-	uint16_t margin = 10;
-	uint16_t padding = 2;
-	uint16_t rect_height = theme->osd_workspace_switcher_boxes_height;
-	uint16_t rect_width = theme->osd_workspace_switcher_boxes_width;
-	bool hide_boxes = theme->osd_workspace_switcher_boxes_width == 0 ||
-		theme->osd_workspace_switcher_boxes_height == 0;
-
-	/* Dimensions */
 	size_t workspace_count = wl_list_length(&server.workspaces.all);
-	uint16_t marker_width = workspace_count * (rect_width + padding) - padding;
-	uint16_t width = margin * 2 + (marker_width < 200 ? 200 : marker_width);
-	uint16_t height = margin * (hide_boxes ? 2 : 3) + rect_height + font_height(&rc.font_osd);
 
-	cairo_t *cairo;
-	cairo_surface_t *surface;
+	/* Count max views on any single workspace for layout */
+	size_t max_windows = 0;
 	struct workspace *workspace;
+	struct view *view;
+
+	wl_list_for_each(workspace, &server.workspaces.all, link) {
+		size_t n = 0;
+		wl_list_for_each(view, &server.views, link) {
+			if (view->mapped && view->workspace == workspace
+					&& view->content_tree) {
+				n++;
+			}
+		}
+		if (n > max_windows) {
+			max_windows = n;
+		}
+	}
+
+	/* Compute workspace indicator dimensions based on content */
+	int windows_per_row = 1;
+	int max_rows = max_windows > 0 ? max_windows : 1;
+	if (max_windows > 4) {
+		windows_per_row = 4;
+		max_rows = (max_windows + 3) / 4;
+	} else if (max_windows > 2) {
+		windows_per_row = 2;
+		max_rows = (max_windows + 1) / 2;
+	} else if (max_windows > 0) {
+		windows_per_row = max_windows;
+	}
+
+	int ws_width = windows_per_row * thumb_max_w
+		+ (windows_per_row - 1) * ws_padding;
+	if (ws_width < 30) {
+		ws_width = 30;
+	}
+	int ws_height = max_rows * thumb_max_h
+		+ (max_rows - 1) * ws_padding;
+	if (ws_height < 20) {
+		ws_height = 20;
+	}
+
+	int text_h = font_height(&rc.font_osd);
+
+	/* OSD dimensions */
+	int osd_width = margin * 2
+		+ (int)workspace_count * (ws_width + ws_padding) - ws_padding;
+	osd_width = osd_width < 200 ? 200 : osd_width;
+	int osd_height = margin + ws_height + margin + text_h + margin;
+
+	struct wlr_box output_box;
 
 	struct output *output;
 	wl_list_for_each(output, &server.outputs, link) {
 		if (!output_is_usable(output)) {
 			continue;
 		}
-		struct lab_data_buffer *buffer = buffer_create_cairo(width, height,
-			output->wlr_output->scale);
-		if (!buffer) {
-			wlr_log(WLR_ERROR, "Failed to allocate buffer for workspace OSD");
-			continue;
-		}
 
-		cairo = cairo_create(buffer->surface);
-
-		/* Background */
-		set_cairo_color(cairo, theme->osd_bg_color);
-		cairo_rectangle(cairo, 0, 0, width, height);
-		cairo_fill(cairo);
-
-		/* Border */
-		set_cairo_color(cairo, theme->osd_border_color);
-		struct wlr_fbox border_fbox = {
-			.width = width,
-			.height = height,
-		};
-		draw_cairo_border(cairo, border_fbox, theme->osd_border_width);
-
-		/* Boxes */
-		uint16_t x;
-		if (!hide_boxes) {
-			x = (width - marker_width) / 2;
-			wl_list_for_each(workspace, &server.workspaces.all, link) {
-				bool active =  workspace == server.workspaces.current;
-				set_cairo_color(cairo, rc.theme->osd_label_text_color);
-				struct wlr_fbox fbox = {
-					.x = x,
-					.y = margin,
-					.width = rect_width,
-					.height = rect_height,
-				};
-				draw_cairo_border(cairo, fbox,
-					theme->osd_workspace_switcher_boxes_border_width);
-				if (active) {
-					cairo_rectangle(cairo, x, margin,
-						rect_width, rect_height);
-					cairo_fill(cairo);
-				}
-				x += rect_width + padding;
-			}
-		}
-
-		/* Text */
-		set_cairo_color(cairo, rc.theme->osd_label_text_color);
-		PangoLayout *layout = pango_cairo_create_layout(cairo);
-		pango_context_set_round_glyph_positions(pango_layout_get_context(layout), false);
-		pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
-
-		/* Center workspace indicator on the x axis */
-		int req_width = font_width(&rc.font_osd, server.workspaces.current->name);
-		req_width = MIN(req_width, width - 2 * margin);
-		x = (width - req_width) / 2;
-		if (!hide_boxes) {
-			cairo_move_to(cairo, x, margin * 2 + rect_height);
-		} else {
-			cairo_move_to(cairo, x, (height - font_height(&rc.font_osd)) / 2.0);
-		}
-		PangoFontDescription *desc = font_to_pango_desc(&rc.font_osd);
-		//pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
-		pango_layout_set_font_description(layout, desc);
-		pango_layout_set_width(layout, req_width * PANGO_SCALE);
-		pango_font_description_free(desc);
-		pango_layout_set_text(layout, server.workspaces.current->name, -1);
-		pango_cairo_show_layout(cairo, layout);
-
-		g_object_unref(layout);
-		surface = cairo_get_target(cairo);
-		cairo_surface_flush(surface);
-		cairo_destroy(cairo);
-
+		/* Create scene tree on first use */
 		if (!output->workspace_osd) {
-			output->workspace_osd = lab_wlr_scene_buffer_create(
-				&server.scene->tree, NULL);
+			output->workspace_osd = lab_wlr_scene_tree_create(
+				&server.scene->tree);
 		}
-		/* Position the whole thing */
-		struct wlr_box output_box;
+
+		/* Remove all children to rebuild */
+		struct wlr_scene_node *child, *next;
+		wl_list_for_each_safe(child, next,
+				&output->workspace_osd->children, link) {
+			wlr_scene_node_destroy(child);
+		}
+
+		/* Background rect with border */
+		struct lab_scene_rect_options bg_opts = {
+			.border_colors = (float *[1]) { theme->osd_border_color },
+			.nr_borders = 1,
+			.border_width = theme->osd_border_width,
+			.bg_color = theme->osd_bg_color,
+			.width = osd_width,
+			.height = osd_height,
+		};
+		lab_scene_rect_create(output->workspace_osd, &bg_opts);
+
+		/* Workspace indicators with window thumbnails */
+		int ws_x = margin;
+		int ws_y = margin;
+		wl_list_for_each(workspace, &server.workspaces.all, link) {
+			int view_idx = 0;
+			wl_list_for_each(view, &server.views, link) {
+				if (!view->mapped
+						|| view->workspace != workspace
+						|| !view->content_tree) {
+					continue;
+				}
+				if (view->current.width <= 0
+						|| view->current.height <= 0) {
+					continue;
+				}
+
+				int col = view_idx % windows_per_row;
+				int row = view_idx / windows_per_row;
+				view_idx++;
+
+				struct wlr_buffer *buf = render_thumb(
+					output, view, thumb_max_w, thumb_max_h);
+				if (!buf) {
+					continue;
+				}
+
+				struct wlr_scene_buffer *sb =
+					lab_wlr_scene_buffer_create(
+						output->workspace_osd, buf);
+				wlr_buffer_drop(buf);
+
+				int bx = ws_x + col * (thumb_max_w + ws_padding);
+				int by = ws_y + row * (thumb_max_h + ws_padding);
+				wlr_scene_node_set_position(
+					&sb->node, bx, by);
+			}
+
+			ws_x += ws_width + ws_padding;
+		}
+
+		/* Workspace name text */
+		struct scaled_font_buffer *font_buf =
+			scaled_font_buffer_create(output->workspace_osd);
+		int text_max_w = osd_width - 2 * margin;
+		scaled_font_buffer_update(font_buf,
+			server.workspaces.current->name, text_max_w,
+			&rc.font_osd, theme->osd_label_text_color,
+			theme->osd_bg_color);
+		int text_x = (osd_width - font_buf->width) / 2;
+		int text_y = margin + ws_height + margin;
+		wlr_scene_node_set_position(&font_buf->scene_buffer->node,
+			text_x, text_y);
+
+		/* Position the whole thing centered on output */
 		wlr_output_layout_get_box(server.output_layout,
 			output->wlr_output, &output_box);
-		int lx = output_box.x + (output_box.width - width) / 2;
-		int ly = output_box.y + (output_box.height - height) / 2;
-		wlr_scene_node_set_position(&output->workspace_osd->node, lx, ly);
-		wlr_scene_buffer_set_buffer(output->workspace_osd, &buffer->base);
-		wlr_scene_buffer_set_dest_size(output->workspace_osd,
-			buffer->logical_width, buffer->logical_height);
-
-		/* And finally drop the buffer so it will get destroyed on OSD hide */
-		wlr_buffer_drop(&buffer->base);
+		int lx = output_box.x + (output_box.width - osd_width) / 2;
+		int ly = output_box.y + (output_box.height - osd_height) / 2;
+		wlr_scene_node_set_position(&output->workspace_osd->node,
+			lx, ly);
 	}
 }
+
 
 static struct workspace *
 workspace_find_by_name(const char *name)
@@ -510,11 +632,8 @@ workspaces_osd_hide(struct seat *seat)
 			continue;
 		}
 		wlr_scene_node_set_enabled(&output->workspace_osd->node, false);
-		wlr_scene_buffer_set_buffer(output->workspace_osd, NULL);
 	}
 	seat->workspace_osd_shown_by_modifier = false;
-
-	/* Update the cursor focus in case it was on top of the OSD before */
 	cursor_update_focus();
 }
 
